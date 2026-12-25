@@ -143,35 +143,39 @@ All 30 packages under `plugins/` declare `caps: []` and are MIT-licensed.
 
 ### 27 Built-In MIT Server Plugins
 
+The server bundles each plugin from its own repository. For a single plugin, use the links below to download a matching native release or contribute changes upstream. Do not load a second copy of a plugin already in your server directory. Native libraries execute in-process; only load trusted builds.
+
+The SDK is `pkg/xb_api` and `pkg/xb_math` at the matching server tag. Source checkouts include pinned plugin snapshots so building a bundle needs no extra GitHub downloads. To refresh one after an upstream change, run `python3 tools/plugin_sources.py update xb_sit <full-commit-sha>`, review the package and `tools/plugin-sources.json` together, and run the plugin tests. CI runs `python3 tools/plugin_sources.py verify` offline.
+
 | Plugin | Description |
 |---|---|
-| `xb_anvilcolors` | Color/formatting codes in anvil item renames |
-| `xb_basics` | Core server utilities and essentials commands |
-| `xb_blocklog` | Block, container, and entity audit logger, lookup, and rollback |
-| `xb_builder` | Region editor, clipboard, brushes, patterns/masks, and undo/redo |
-| `xb_chat` | Chat formatting and team-chat routing |
-| `xb_chatcolor` | Persistent per-player chat color and style selection |
-| `xb_claims` | Land claiming and chunk-based protection |
-| `xb_cmdhide` | Command hiding, tab-completion filtering, and OP protection |
-| `xb_combattag` | PvP combat tagging and logout protection |
-| `xb_customcmd` | Custom command aliases and chest icon menus |
-| `xb_discordbridge` | Discord webhook bridge and account linking |
-| `xb_feather` | Feather Client server integration bridge |
-| `xb_graves` | Death graves item protection and retrieval |
-| `xb_holograms` | Display-entity holograms |
-| `xb_invrollback` | Automatic inventory backup and rollback |
-| `xb_invwatch` | Live inventory and enderchest viewer/editor |
-| `xb_menus` | Configurable chest-GUI menus |
-| `xb_npcs` | Click-command NPCs |
-| `xb_perms` | Role-based access control (RBAC) permissions |
-| `xb_regions` | Cuboid region protection |
-| `xb_sit` | Sitting, laying, bellyflop, crawling, and click-to-sit |
-| `xb_startcommands` | Startup and player-join delayed command runner |
-| `xb_tab` | Tablist, nametag team sorting, sidebar scoreboard, and bossbar HUD |
-| `xb_teams` | Teams and clans management |
-| `xb_vanish` | Staff vanish visibility control |
-| `xb_voice` | Simple Voice Chat (compat v20) session and routing plugin |
-| `xb_worlds` | Multi-world and cuboid portal management |
+| [`xb_anvilcolors`](https://github.com/beichenmc/beichen-anvilcolors) | Color/formatting codes in anvil item renames |
+| [`xb_basics`](https://github.com/beichenmc/beichen-basics) | Core server utilities and essentials commands |
+| [`xb_blocklog`](https://github.com/beichenmc/beichen-blocklog) | Block, container, and entity audit logger, lookup, and rollback |
+| [`xb_builder`](https://github.com/beichenmc/beichen-builder) | Region editor, clipboard, brushes, patterns/masks, and undo/redo |
+| [`xb_chat`](https://github.com/beichenmc/beichen-chat) | Chat formatting and team-chat routing |
+| [`xb_chatcolor`](https://github.com/beichenmc/beichen-chatcolor) | Persistent per-player chat color and style selection |
+| [`xb_claims`](https://github.com/beichenmc/beichen-claims) | Land claiming and chunk-based protection |
+| [`xb_cmdhide`](https://github.com/beichenmc/beichen-cmdhide) | Command hiding, tab-completion filtering, and OP protection |
+| [`xb_combattag`](https://github.com/beichenmc/beichen-combattag) | PvP combat tagging and logout protection |
+| [`xb_customcmd`](https://github.com/beichenmc/beichen-customcmd) | Custom command aliases and chest icon menus |
+| [`xb_discordbridge`](https://github.com/beichenmc/beichen-discordbridge) | Discord webhook bridge and account linking |
+| [`xb_feather`](https://github.com/beichenmc/beichen-feather-bridge) | Feather Client server integration bridge |
+| [`xb_graves`](https://github.com/beichenmc/beichen-graves) | Death graves item protection and retrieval |
+| [`xb_holograms`](https://github.com/beichenmc/beichen-holograms) | Display-entity holograms |
+| [`xb_invrollback`](https://github.com/beichenmc/beichen-inventoryrollback) | Automatic inventory backup and rollback |
+| [`xb_invwatch`](https://github.com/beichenmc/beichen-inventorywatch) | Live inventory and enderchest viewer/editor |
+| [`xb_menus`](https://github.com/beichenmc/beichen-menus) | Configurable chest-GUI menus |
+| [`xb_npcs`](https://github.com/beichenmc/beichen-npcs) | Click-command NPCs |
+| [`xb_perms`](https://github.com/beichenmc/beichen-perms) | Role-based access control (RBAC) permissions |
+| [`xb_regions`](https://github.com/beichenmc/beichen-regions) | Cuboid region protection |
+| [`xb_sit`](https://github.com/beichenmc/beichen-sit) | Sitting, laying, bellyflop, crawling, and click-to-sit |
+| [`xb_startcommands`](https://github.com/beichenmc/beichen-startcommands) | Startup and player-join delayed command runner |
+| [`xb_tab`](https://github.com/beichenmc/beichen-tab) | Tablist, nametag team sorting, sidebar scoreboard, and bossbar HUD |
+| [`xb_teams`](https://github.com/beichenmc/beichen-teams) | Teams and clans management |
+| [`xb_vanish`](https://github.com/beichenmc/beichen-vanish) | Staff vanish visibility control |
+| [`xb_voice`](https://github.com/beichenmc/beichen-voice) | Simple Voice Chat (compat v20) session and routing plugin |
+| [`xb_worlds`](https://github.com/beichenmc/beichen-worlds) | Multi-world and cuboid portal management |
 
 ### 3 Reference / Demo Packages
 
