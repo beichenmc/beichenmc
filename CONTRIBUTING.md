@@ -1,6 +1,12 @@
 # Contributing to BeichenMC
 
-Thanks for helping improve BeichenMC (`xbeichen`). Everything in this repository is pure Blood (`0.0.23`) and licensed under the [MIT License](LICENSE).
+**Issues are the best way to help.** Bug reports, crash logs, differences from vanilla and ideas are all welcome in the [issue tracker](https://github.com/beichenmc/beichenmc/issues).
+
+We don't take pull requests from outside right now. The project moves fast, and we have to be careful about where Minecraft-related code comes from. If you've fixed something, open an issue and describe the problem and how you solved it. We'll credit you if we use it.
+
+Please describe Minecraft's behavior from playing or testing it. Don't paste decompiled Minecraft code or attach Mojang files.
+
+It's [MIT](LICENSE), so forks are welcome. The rest of this guide is for collaborators and for anyone building their own fork. Everything in this repository is pure Blood (`0.0.23`).
 
 ---
 
@@ -28,7 +34,7 @@ export BLOOD_DB=/tmp/blood-db-dev
 
 ## 2. Required Verification Checks
 
-Run all five checks locally before opening a pull request:
+Collaborators run all of these checks locally before opening a pull request:
 
 ```bash
 blood pkg fetch

@@ -160,7 +160,7 @@ See [docs/PROXY_SETUP.md](docs/PROXY_SETUP.md) for the matching `beichenmc-proxy
 | [docs/PROXY_SETUP.md](docs/PROXY_SETUP.md) | Pure-Blood `beichenmc-proxy`, Java/Bedrock crossplay, OpenSSL 3 crypto, CLI & RCON |
 | [docs/EULA_COMPLIANCE.md](docs/EULA_COMPLIANCE.md) | Zero-Mojang-assets policy, local `--extract` workflow, runtime `eula.txt` gate |
 | [CHANGELOG.md](CHANGELOG.md) | Release notes for `v1.0.0-alpha.1` and `rust-v0.5` history pointer |
-| [CONTRIBUTING.md](CONTRIBUTING.md) | Contributor setup, required checks, clean-room & PII-free git hygiene |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | How to help (issues, not pull requests), plus setup and required checks for collaborators and forks |
 | [SECURITY.md](SECURITY.md) | Supported versions, private vulnerability reporting, threat model & toolchain notes |
 
 ---

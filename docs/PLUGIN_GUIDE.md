@@ -143,7 +143,7 @@ All 30 packages under `plugins/` declare `caps: []` and are MIT-licensed.
 
 ### 27 Built-In MIT Server Plugins
 
-The server bundles each plugin from its own repository. For a single plugin, use the links below to download a matching native release or contribute changes upstream. Do not load a second copy of a plugin already in your server directory. Native libraries execute in-process; only load trusted builds.
+The server bundles each plugin from its own repository. For a single plugin, use the links below to download a matching native release or report a problem. Do not load a second copy of a plugin already in your server directory. Native libraries execute in-process; only load trusted builds.
 
 The SDK is `pkg/xb_api` and `pkg/xb_math` at the matching server tag. Source checkouts include pinned plugin snapshots so building a bundle needs no extra GitHub downloads. To refresh one after an upstream change, run `python3 tools/plugin_sources.py update xb_sit <full-commit-sha>`, review the package and `tools/plugin-sources.json` together, and run the plugin tests. CI runs `python3 tools/plugin_sources.py verify` offline.
 
