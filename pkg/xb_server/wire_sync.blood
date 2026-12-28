@@ -41,8 +41,7 @@ priv fn fit_player_pose(srv: ServerState, s: Session, pose: i32) -> i32 {
     if pose != xb_proto.POSE_STANDING && pose != xb_proto.POSE_CROUCHING { return pose }
     if s.vitals.gamemode == .Spectator || srv.stage8.rider_vehicle.contains(s.entity_id) { return pose }
     let dim = s8_dim_to_u8(stage10_player_dim(srv.stage10, s.conn_id.raw))
-    let head = xb_math.BlockPos.new(floor_to_i32(s.x), floor_to_i32(s.y + 1.0), floor_to_i32(s.z))
-    if dim_get_block(srv, dim, head) == 0u32 && s.y == s.y.floor() { return pose }
+
     for h in [1.8f64, 1.5, 0.6] {
         if h == 1.8 && pose == xb_proto.POSE_CROUCHING { continue }
         let box = xb_math.Aabb.new(s.x - 0.2999999, s.y, s.z - 0.2999999, s.x + 0.2999999, s.y + h - 1.0e-7, s.z + 0.2999999)
@@ -53,8 +52,13 @@ priv fn fit_player_pose(srv: ServerState, s: Session, pose: i32) -> i32 {
     pose
 }
 
-pub fn compute_session_pose(s: Session) -> i32 {
-    compute_session_pose_for(s, fp_session_is_swimming(s))
+priv fn resolved_player_pose(srv: ServerState, s: Session, swimming: bool) -> i32 {
+    if seat_wire_pose_override(srv, s.conn_id.raw) is .Some(ov) { return ov }
+    fit_player_pose(srv, s, compute_session_pose_for(s, swimming))
+}
+
+pub fn compute_session_pose(srv: ServerState, s: Session) -> i32 {
+    resolved_player_pose(srv, s, fp_session_is_swimming(s))
 }
 
 /// Returns `true` when non-spectator session has visible-particle effects and all of them are ambient.
@@ -438,11 +442,11 @@ pub fn sync_player_attributes_if_changed(
 // Entity metadata (id 102)
 // ---------------------------------------------------------------------------
 
-priv fn build_full_player_metadata(s: Session) -> xb_proto.SetEntityData {
+priv fn build_full_player_metadata(srv: ServerState, s: Session) -> xb_proto.SetEntityData {
     let b = xb_proto.EntityDataBuilder.new()
     b.push_byte(xb_proto.META_ENTITY_FLAGS, compute_session_entity_flags(s))
     b.push_varint(xb_proto.META_AIR_SUPPLY, s.vitals.air_supply)
-    b.push_pose(xb_proto.META_POSE, compute_session_pose(s))
+    b.push_pose(xb_proto.META_POSE, compute_session_pose(srv, s))
     push_sleeping_pos(mut b, session_sleeping_pos(s))
     b.push_byte(xb_proto.META_LIVING_FLAGS, compute_session_living_flags(s))
     b.push_varint(xb_proto.META_TICKS_FROZEN, s.ticks_frozen.to_i32())
@@ -464,7 +468,7 @@ pub fn send_player_metadata_full_to(
     s: Session,
 ) -> bool needs { xb_net.NetTransport } {
     srv.writer.clear()
-    build_full_player_metadata(s).encode(mut srv.writer)
+    build_full_player_metadata(srv, s).encode(mut srv.writer)
     send_packet_from_writer(mut srv, to_conn, xb_proto.PLAY_CB_SET_ENTITY_DATA)
 }
 
@@ -473,7 +477,7 @@ pub fn broadcast_player_metadata_full(
     s: Session,
 ) needs { xb_net.NetTransport } {
     srv.writer.clear()
-    build_full_player_metadata(s).encode(mut srv.writer)
+    build_full_player_metadata(srv, s).encode(mut srv.writer)
     tr_broadcast_to_trackers_and_conn(mut srv, s.entity_id, s.conn_id.raw, xb_proto.PLAY_CB_SET_ENTITY_DATA)
 }
 
@@ -482,10 +486,7 @@ pub fn flush_player_metadata_if_dirty(
     mut s: Session,
 ) needs { xb_net.NetTransport } {
     let flags = compute_session_entity_flags(s)
-    let pose = match seat_wire_pose_override(srv, s.conn_id.raw) {
-        .Some(ov) => ov,
-        .None => fit_player_pose(srv, s, compute_session_pose(s)),
-    }
+    let pose = compute_session_pose(srv, s)
     let sleeping_pos = session_sleeping_pos(s)
     let living = compute_session_living_flags(s)
     let air = s.vitals.air_supply

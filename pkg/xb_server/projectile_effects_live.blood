@@ -223,11 +223,13 @@ pub fn pe_explode_tnt_minecart(
     let (swapped, prev, phys) = s8_veh_dim_enter(mut srv, dim)
     defer { s8_veh_dim_leave(mut srv, swapped, prev, phys) }
     let eid_signed = meid.cast_signed()
-    s8_broadcast_mob_remove_at(mut srv, meid, mx, mz)
-    let _ = srv.stage8.last_sent_pos.remove(meid)
-    let _ = srv.stage8.last_sent_on_fire.remove(meid)
-    s8_cleanup_entity_state(mut srv, eid_signed)
-    let _ = srv.stage8.mobs.despawn_mob(meid)
+    defer {
+        s8_broadcast_mob_remove_at(mut srv, meid, mx, mz)
+        let _ = srv.stage8.last_sent_pos.remove(meid)
+        let _ = srv.stage8.last_sent_on_fire.remove(meid)
+        s8_cleanup_entity_state(mut srv, eid_signed)
+        let _ = srv.stage8.mobs.despawn_mob(meid)
+    }
     if !effective_world_tnt_explodes(srv) {
         return
     }
@@ -511,34 +513,62 @@ priv fn pe_hit_virtual(
     kind: xb_combat.DamageKind, damage: f32, burning: bool,
     x: f64, y: f64, z: f64, dx: f64, dz: f64,
 ) -> bool needs { xb_net.NetTransport } {
-    let .Some(vp) = srv.virtual_players.entries.remove(eid) else { return false }
     let conn = find_conn_by_entity_id(srv, owner)
-    let allowed = if conn is .Some(cid) {
+    let .Some(vp) = srv.virtual_players.entries.get_view(eid) else { return false }
+    if !vp_hit_allowed(srv, vp, owner, conn) { return false }
+    let dim = vp.dim
+    let name = vp.profile_name.clone()
+    queue_plugin_projectile_hit(mut srv, conn ?? 0u64, dim, direct, projectile, 0u64, name, eid, "player", x, y, z)
+    vp_apply_direct_hit(mut srv, eid, owner, direct, projectile, kind, damage, burning, dx, dz)
+}
+
+priv fn vp_hit_allowed(srv: ServerState, vp: VirtualPlayerEntry, owner: i32, conn: Option<u64>) -> bool {
+    if vp.dead || vp.health <= 0.0f32 || srv.stage7.entity_invulnerable.contains(vp.entity_id) { return false }
+    if conn is .Some(cid) {
         match srv.sessions.get_view(cid) {
-            .Some(p) => vp_pvp_and_team_allow_dim(srv, conn, p.name, .None, vp.profile_name, vp.dim),
+            .Some(p) => s8_dim_to_u8(stage10_player_dim(srv.stage10, cid)) == vp.dim && vp_pvp_and_team_allow_dim(srv, conn, p.name, .None, vp.profile_name, vp.dim),
             .None => false,
         }
     } else if srv.virtual_players.entries.get_view(owner) is .Some(att) {
-        att.owner == vp.owner && vp_pvp_and_team_allow_dim(srv, .None, att.profile_name, .None, vp.profile_name, vp.dim)
+        att.dim == vp.dim && att.owner == vp.owner && vp_pvp_and_team_allow_dim(srv, .None, att.profile_name, .None, vp.profile_name, vp.dim)
     } else { true }
-    if !allowed {
-        srv.virtual_players.entries.insert(eid, move vp)
-        return false
-    }
-    queue_plugin_projectile_hit(mut srv, conn ?? 0u64, vp.dim, direct, projectile,
-        0u64, vp.profile_name, eid, "player", x, y, z)
-    let scaled = s8_source_player_damage(srv, damage, kind, owner, projectile)
-    if scaled <= 0.0f32 {
-        srv.virtual_players.entries.insert(eid, move vp)
-        return false
-    }
+}
+
+priv fn vp_resolve_direct_hit(srv: ServerState, vp: VirtualPlayerEntry, scaled: f32, kind: xb_combat.DamageKind, dx: f64, dz: f64) -> xb_combat.DamageResolution {
     let hurt = vp_hurt_state(srv, vp)
     let blocks = vp_blocks_attacks(srv, vp, kind)
-    let blocking = xb_combat.is_shield_blocking_with(blocks, hurt.shield_blocking, hurt.shield_cooldown_ticks,
+    let blocking = (dx != 0.0 || dz != 0.0) && xb_combat.is_shield_blocking_with(blocks, hurt.shield_blocking, hurt.shield_cooldown_ticks,
         kind, vp.yaw, vp.x, vp.z, vp.x - dx, vp.z - dz)
     let armor = vp_armor_profile(srv, vp, kind, 0.0f32)
-    let res = xb_combat.apply_hurt_with_iframes_blocks(hurt, scaled, kind, armor, blocks,
+    xb_combat.apply_hurt_with_iframes_blocks(hurt, scaled, kind, armor, blocks,
         if blocking { .FrontalBlock } else { .None })
+}
+
+priv fn vp_command_hit(mut srv: ServerState, eid: i32, owner: i32, direct: i32, cause: str, kind: xb_combat.DamageKind, amount: f32) -> bool needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    let conn = find_conn_by_entity_id(srv, owner)
+    let .Some(vp) = srv.virtual_players.entries.get_view(eid) else { return false }
+    if !vp_hit_allowed(srv, vp, owner, conn) { return false }
+    let (dx, dz) = match s8_entity_pos_yaw(srv, direct) {
+        .Some(p) => (vp.x - p.0, vp.z - p.2),
+        .None => (0.0f64, 0.0f64),
+    }
+    let scaled = s8_source_player_damage(srv, amount, kind, owner, cause)
+    let preview = vp_resolve_direct_hit(srv, vp, scaled, kind, dx, dz)
+    if !preview.applied && !preview.blocked_by_shield { return false }
+    let decision = dispatch_plugin_mob_damage(mut srv, conn ?? 0u64, eid, "minecraft:player", VP_DETAIL_TAG,
+        preview.final_damage.to_f64(), preview.new_health)
+    if decision is .Cancel { .. } { return false }
+    vp_apply_direct_hit(mut srv, eid, owner, direct, cause, kind, amount, false, dx, dz)
+}
+
+priv fn vp_apply_direct_hit(mut srv: ServerState, eid: i32, owner: i32, direct: i32, cause: str, kind: xb_combat.DamageKind,
+    damage: f32, burning: bool, dx: f64, dz: f64) -> bool needs { xb_net.NetTransport } {
+    let conn = find_conn_by_entity_id(srv, owner)
+    let .Some(vp) = srv.virtual_players.entries.get_view(eid) else { return false }
+    if !vp_hit_allowed(srv, vp, owner, conn) { return false }
+    let scaled = s8_source_player_damage(srv, damage, kind, owner, cause)
+    let res = vp_resolve_direct_hit(srv, vp, scaled, kind, dx, dz)
+    let .Some(vp) = srv.virtual_players.entries.remove(eid) else { return false }
     if res.blocked_by_shield {
         vp_broadcast_shield_feedback(mut srv, eid, conn, vp.x, vp.y, vp.z, false)
     } else if res.applied {

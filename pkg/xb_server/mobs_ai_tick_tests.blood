@@ -1,6 +1,95 @@
-/// Focused regression tests for drowned trident ranged attacks,
-/// `minecraft:entity.drowned.shoot` sound, and unarmed drowned melee fallback.
+/// Live mob movement, feedback and drowned attack regressions.
 namespace xb_server
+
+test "crossbow rocket sweeps thin entries at high speed, clips entities at walls and excludes its owner" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer) } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.world.insert_chunk(xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(0, 0), -64, 24u64, 0u32))
+        let e = ir_test_extra(10, S8_EXTRA_FIREWORK, 0u8, 0.99999, 64.5, 0.25, 1)
+        e.vz = 14.0
+        assert firework_contact(srv, e, 30) == (1.0, false)
+        let target = xb_net.client_connect(hub, "127.0.0.1:45108")
+        ir_test_attach_player(mut srv, target, "Target", 30, 0.99, 64.0, 10.5, .Survival)
+        assert firework_contact(srv, e, 30) == (1.0, false)
+        assert firework_contact(srv, e, 31).1
+        let _ = srv.world.set_block(xb_math.BlockPos.new(0, 64, 7), DEFAULT_STONE_STATE_ID)
+        let (fraction, hit_actor) = firework_contact(srv, e, 31)
+        assert !hit_actor && (e.z + e.vz * fraction - 7.0).abs() < 0.00001
+        e.x = 1.01
+        assert firework_contact(srv, e, 30) == (1.0, false)
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "walking mobs emit one species cue to nearby players and respect silence" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer) } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let near = xb_net.client_connect(hub, "127.0.0.1:45104")
+        let far = xb_net.client_connect(hub, "127.0.0.1:45105")
+        ir_test_attach_player(mut srv, near, "Near", 30, 0.5, 64.0, 0.5, .Survival)
+        ir_test_attach_player(mut srv, far, "Far", 31, 32.5, 64.0, 0.5, .Survival)
+        let cow = srv.stage8.mobs.spawn_mob(.Cow, 1.5, 64.0, 0.5)
+        s8_play_mob_step(mut srv, cow, .Cow)
+        let sounds = fpt_collect_sounds(drain_s2c(hub, near).view_of())
+        assert sounds.len() == 1u64 && sounds[0].sound.name == "minecraft:entity.cow.step"
+        assert sounds[0].source == xb_proto.SOUND_SRC_NEUTRAL
+        assert fpt_collect_sounds(drain_s2c(hub, far).view_of()).is_empty()
+
+        let extra = xb_nbt.NbtCompound.new()
+        extra.put_str("sound_variant", "minecraft:moody")
+        srv.stage8.mob_nbt_extra.insert(cow, move extra)
+        s8_play_mob_step(mut srv, cow, .Cow)
+        let silent = xb_nbt.NbtCompound.new()
+        silent.put_byte("Silent", 1i8)
+        srv.stage8.mob_nbt_extra.insert(cow, move silent)
+        s8_play_mob_step(mut srv, cow, .Cow)
+        let variant = fpt_collect_sounds(drain_s2c(hub, near).view_of())
+        assert variant.len() == 1u64 && variant[0].sound.name == "minecraft:entity.cow_moody.step"
+
+        let husk = srv.stage8.mobs.spawn_mob(.Husk, 1.5, 64.0, 0.5)
+        s8_play_mob_step(mut srv, husk, .Husk)
+        let hostile = fpt_collect_sounds(drain_s2c(hub, near).view_of())
+        assert hostile.len() == 1u64 && hostile[0].sound.name == "minecraft:entity.zombie.step"
+        assert hostile[0].source == xb_proto.SOUND_SRC_HOSTILE
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "slime jump apex is independent of size while magma cubes jump higher" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub) } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.world.insert_chunk(xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(0, 0), -64, 24u64, 0u32))
+        let _ = srv.world.set_block(xb_math.BlockPos.new(8, 63, 8), DEFAULT_STONE_STATE_ID)
+        for i in 0u64..4u64 {
+            let kind = if i == 2u64 { S8_EXTRA_MAGMA_CUBE } else { S8_EXTRA_SLIME }
+            let size = if i == 0u64 { 1i32 } else { 2i32 }
+            let e = ir_test_extra(100 + i.to_i32(), kind, 0u8, 8.5, 64.0, 8.5, size)
+            e.no_ai = i == 3u64
+            if !e.no_ai { e.vy = -0.0784 }
+            let _ = ir_test_push_extra(mut srv, e)
+            let apex = e.y
+            for _ in 0u64..10u64 {
+                e = s8_tick_slime(mut srv, mut e)
+                apex = std.f64.max(apex, e.y)
+            }
+            if e.no_ai {
+                assert apex == 64.0 && e.y == 64.0
+            } else if kind == S8_EXTRA_MAGMA_CUBE {
+                assert apex > 66.5 && apex < 66.6
+            } else {
+                assert apex > 65.25 && apex < 65.26
+            }
+        }
+    }
+    std.sync.Shared.release_mutex(move hub)
+}
 
 priv fn dtr_setup_world(dir: str) -> ServerState needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(dir)?

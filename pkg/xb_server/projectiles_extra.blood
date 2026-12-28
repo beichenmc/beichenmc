@@ -1626,6 +1626,32 @@ priv fn s8_firework_explode(mut srv: ServerState, e: S8ExtraEntity) needs { xb_n
     }
 }
 
+// Sweep the full shot, clipping entity tests at the first collision in this level.
+priv fn firework_contact(srv: ServerState, e: S8ExtraEntity, owner: i32) -> (f64, bool) {
+    let .Some(world) = er_world(srv, e.dim) else { return (0.0, false) }
+    let shapes: Option<view xb_data.CollisionShapes> = match srv.block_registry {
+        .Some(reg) => .Some(reg.shapes),
+        .None => .None,
+    }
+    let block = xb_combat.segment_block_fraction(world, shapes, xb_math.Vec3.new(e.x, e.y, e.z), xb_math.Vec3.new(e.vx, e.vy, e.vz))
+    let limit = block ?? 1.0
+    let entity = false
+    let snapshot = pd_snapshot_world_hitboxes(srv)
+    if snapshot.index.lookup(e.dim) is .Some(i) {
+        let margin = xb_combat.projectile_margin(e.age + 1u32)
+        for j in 0..snapshot.worlds[i].boxes.len() {
+            let hb = snapshot.worlds[i].boxes[j]
+            if hb.entity_id == owner { continue }
+            let box = hb.box.inflate(margin, margin, margin)
+            if pe_segment_box_entry_t(e.x, e.y, e.z, e.vx, e.vy, e.vz, box) is .Some(t) && t < limit {
+                limit = t
+                entity = true
+            }
+        }
+    }
+    (limit, entity)
+}
+
 priv fn s8_tick_firework(mut srv: ServerState, mut e: S8ExtraEntity) -> S8ExtraEntity needs { xb_net.NetTransport, xb_plugins.HotLoader } {
     let m = s8_extra_meta_of(srv, e.entity_id, e.kind)
     m.life += 1
@@ -1639,7 +1665,26 @@ priv fn s8_tick_firework(mut srv: ServerState, mut e: S8ExtraEntity) -> S8ExtraE
         broadcast_sound(mut srv, "minecraft:entity.firework_rocket.launch", xb_proto.SOUND_SRC_AMBIENT, e.x, e.y, e.z, 3.0f32, 1.0f32, .None)
         srv.stage8.pending_dim = previous
     }
-    if m.life > life_limit || (fixed && m.life == life_limit) {
+    let angled = srv.stage7.extra_summon_nbt.get_view(e.entity_id.cast_unsigned()) is .Some(tag)
+        && (tag.get_bool("ShotAtAngle") ?? false)
+    let detonate = m.life > life_limit || (fixed && m.life == life_limit)
+    if angled && !detonate && (e.vx != 0.0 || e.vy != 0.0 || e.vz != 0.0) {
+        let (fraction, hit_entity) = firework_contact(srv, e, m.owner_eid)
+        if fraction < 1.0 {
+            e.x += e.vx * fraction
+            e.y += e.vy * fraction
+            e.z += e.vz * fraction
+            e.vx = 0.0
+            e.vy = 0.0
+            e.vz = 0.0
+            s8_extra_send_move(mut srv, e)
+            // Plain rockets stop at a wall and expire normally; payloads ignite on impact.
+            detonate = hit_entity || (srv.stage7.extra_summon_nbt.get_view(e.entity_id.cast_unsigned()) is .Some(nb)
+                && nb.get_compound("item") is .Some(ic) && ic.get_compound("components") is .Some(cc)
+                && cc.get_compound("minecraft:fireworks") is .Some(fw) && fw.get_list("explosions") is .Some(ex) && ex.len() > 0u64)
+        }
+    }
+    if detonate {
         srv.writer.clear()
         xb_proto.EntityEvent { entity_id: e.entity_id, event_id: 17i8 }.encode(mut srv.writer)
         s8_broadcast_to_viewers_dim_type(mut srv, e.dim, e.x, e.z, xb_proto.PLAY_CB_ENTITY_EVENT, s8_extra_type_id(e.kind))
@@ -1655,8 +1700,6 @@ priv fn s8_tick_firework(mut srv: ServerState, mut e: S8ExtraEntity) -> S8ExtraE
     e.x += e.vx
     e.y += e.vy
     e.z += e.vz
-    let angled = srv.stage7.extra_summon_nbt.get_view(e.entity_id.cast_unsigned()) is .Some(tag)
-        && (tag.get_bool("ShotAtAngle") ?? false)
     if !angled {
         e.vx *= 1.15
         e.vy += 0.04
@@ -2443,17 +2486,51 @@ priv fn s8_tick_slime(mut srv: ServerState, mut e: S8ExtraEntity) -> S8ExtraEnti
             if !s8_mob_is_silent(srv, e.entity_id.cast_unsigned()) {
                 tr_broadcast_sound(mut srv, e.entity_id, "$sname.squish", xb_proto.SOUND_SRC_HOSTILE, e.x, e.y + e.size.to_f64() * 0.5, e.z, 1.6f32, 0.9f32)
             }
-        } else if (e.age % 10u32) == 0u32 {
-            let jump = 0.42f64 + e.size.to_f64() * 0.1f64
-            e.vy = jump
+        }
+        let (delay, turn, heading) = srv.stage8.cube_goal.lookup(e.entity_id) ?? (0, 0, e.yaw)
+        let aggressive = false
+        let nearest = 256.0f64
+        for i in 0..srv.play_conns.len() {
+            let cid = srv.play_conns.items_view()[i]
+            let .Some(p) = srv.sessions.get_view(cid) else { continue }
+            if p.vitals.dead || p.vitals.gamemode.is_invulnerable() || s8_dim_to_u8(stage10_player_dim(srv.stage10, cid)) != e.dim { continue }
+            let dx = p.x - e.x
+            let dz = p.z - e.z
+            let dy = p.y - e.y
+            let d2 = dx * dx + dy * dy + dz * dz
+            if d2 >= nearest || dy.abs() > 4.0 { continue }
+            if s8_ray_clip(srv, e.x, e.y + 0.4, e.z, dx, dy + 1.0, dz).is_some() { continue }
+            nearest = d2
+            heading = (s8_atan2(-dx, dz) * 57.29577951308232).to_f32()
+            aggressive = true
+        }
+        if !aggressive {
+            if turn <= 0 {
+                turn = 40 + srv.stage8.rng.next_int_bounded(60)
+                heading = srv.stage8.rng.next_int_bounded(360).to_f32()
+            }
+            turn -= 1
+        }
+        e.yaw += std.num.clamp(xb_math.wrap_degrees_f32(heading - e.yaw), -90.0f32, 90.0f32)
+        if delay > 0 {
+            delay -= 1
+        } else if !slime_landed || pre_y >= -0.05 {
+            delay = 10 + srv.stage8.rng.next_int_bounded(20)
+            if e.kind == S8_EXTRA_MAGMA_CUBE { delay *= 4 }
+            if aggressive && (e.size > 1 || e.kind == S8_EXTRA_MAGMA_CUBE) { delay /= 3 }
+            // Only magma cubes add their size to the normal ground jump.
+            let bonus = if e.kind == S8_EXTRA_MAGMA_CUBE { e.size.to_f32() * 0.1f32 } else { 0.0f32 }
+            e.vy = (0.42f32 + bonus).to_f64()
             let yaw_s = xb_math.sin_f32(e.yaw * xb_math.DEG_TO_RAD).to_f64()
             let yaw_c = xb_math.cos_f32(e.yaw * xb_math.DEG_TO_RAD).to_f64()
-            e.vx = -yaw_s * 0.35
-            e.vz = yaw_c * 0.35
+            let speed = 0.2 + e.size.to_f64() * 0.1
+            e.vx += -yaw_s * speed
+            e.vz += yaw_c * speed
             if !s8_mob_is_silent(srv, e.entity_id.cast_unsigned()) {
                 tr_broadcast_sound(mut srv, e.entity_id, "$sname.jump", xb_proto.SOUND_SRC_HOSTILE, e.x, e.y + e.size.to_f64() * 0.5, e.z, 1.6f32, 0.9f32)
             }
         }
+        srv.stage8.cube_goal.insert(e.entity_id, (delay, turn, heading))
     }
     // Fall damage + fire/lava contact for live slimes (`LivingEntity`).
     let m0 = s8_extra_meta_of(srv, e.entity_id, e.kind)
@@ -2626,6 +2703,7 @@ priv fn s8_tick_extras(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTrans
                 )
             }
             let _ = srv.stage8.last_sent_extra_pos.remove(e.entity_id)
+            let _ = srv.stage8.cube_goal.remove(e.entity_id)
             let _ = srv.stage8.extra_meta.remove(e.entity_id)
             s8_broadcast_extra_remove_kind(mut srv, e.entity_id, e0.kind, e.dim, e.x, e.z)
             continue

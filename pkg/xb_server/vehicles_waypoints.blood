@@ -52,6 +52,17 @@ priv fn s8_veh_is_hopper(srv: ServerState, ueid: u32) -> bool {
     s8_veh_kind_name(srv, ueid) == "minecraft:hopper_minecart"
 }
 
+priv fn prime_tnt_cart(mut srv: ServerState, id: u32, fuse: i32, x: f64, y: f64, z: f64) needs { xb_net.NetTransport } {
+    srv.stage8.vehicle_tnt_fuse.insert(id, fuse)
+    let eid = id.cast_signed()
+    srv.writer.clear()
+    xb_proto.EntityEvent { entity_id: eid, event_id: 70i8 }.encode(mut srv.writer)
+    tr_broadcast_to_trackers(mut srv, eid, xb_proto.PLAY_CB_ENTITY_EVENT)
+    if !s8_mob_is_silent(srv, id) {
+        tr_broadcast_sound(mut srv, eid, "minecraft:entity.tnt.primed", xb_proto.SOUND_SRC_BLOCKS, x, y, z, 1.0f32, 1.0f32)
+    }
+}
+
 priv fn s8_veh_is_tnt(srv: ServerState, ueid: u32) -> bool {
     s8_veh_kind_name(srv, ueid) == "minecraft:tnt_minecart"
 }
@@ -1146,7 +1157,7 @@ priv fn s8_tick_minecart(
         }
         if is_tnt && powered && (srv.stage8.vehicle_tnt_fuse.lookup(ueid) ?? -1i32) == -1i32
             && effective_world_tnt_explodes(srv) {
-            srv.stage8.vehicle_tnt_fuse.insert(ueid, 80i32)
+            prime_tnt_cart(mut srv, ueid, 80, x, feet, z)
         }
     }
     if is_tnt {
@@ -1165,7 +1176,7 @@ priv fn s8_tick_minecart(
             let bname = s8_block_record_name(srv, floor_to_i32(x), floor_to_i32(feet + 0.1), floor_to_i32(z))
             if (bname == "minecraft:fire" || bname == "minecraft:lava") && effective_world_tnt_explodes(srv) {
                 let f = srv.stage8.rng.next_int_bounded(20) + srv.stage8.rng.next_int_bounded(20)
-                srv.stage8.vehicle_tnt_fuse.insert(ueid, f)
+                prime_tnt_cart(mut srv, ueid, f, x, feet, z)
             }
         }
         if horizontal_collision {
@@ -1509,9 +1520,35 @@ priv fn s8_veh_push_entities(mut srv: ServerState, ueid: u32, x: f64, feet: f64,
             }
         }
         if is_other_cart {
+            // The contacted cart accepts pushes only along its own rail heading.
+            let front_is_furnace = s8_veh_is_furnace(srv, other)
+            let back_is_furnace = s8_veh_is_furnace(srv, ueid)
             let v = srv.stage8.mobs.hot.view_of_mut()
-            v.vx[row] += ix
-            v.vz[row] += iz
+            let rot = v.yaw[row] * xb_math.DEG_TO_RAD
+            let dot = mut_x * xb_math.cos_f32(rot).to_f64() + mut_z * xb_math.sin_f32(rot).to_f64()
+            if dot.abs() < 0.800000011920929 { continue }
+            let ux = vx + add_x
+            let uz = vz + add_z
+            let wx = v.vx[row]
+            let wz = v.vz[row]
+            if front_is_furnace && !back_is_furnace {
+                v.vx[row] = wx * 0.95
+                v.vz[row] = wz * 0.95
+                add_x += wx - ix - ux * 0.8
+                add_z += wz - iz - uz * 0.8
+            } else if back_is_furnace && !front_is_furnace {
+                v.vx[row] = wx * 0.2 + ux + ix
+                v.vz[row] = wz * 0.2 + uz + iz
+                add_x -= ux * 0.05
+                add_z -= uz * 0.05
+            } else {
+                let avg_x = (ux + wx) * 0.5
+                let avg_z = (uz + wz) * 0.5
+                v.vx[row] = wx * 0.2 + avg_x + ix
+                v.vz[row] = wz * 0.2 + avg_z + iz
+                add_x += avg_x - ix - ux * 0.8
+                add_z += avg_z - iz - uz * 0.8
+            }
         } else {
             let v = srv.stage8.mobs.hot.view_of_mut()
             v.vx[row] += ix
